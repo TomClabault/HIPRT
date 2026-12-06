@@ -305,8 +305,10 @@ class TraversalBase
 		uint32_t&		triangleMask,
 		hiprtHit&		hit );
 
-	HIPRT_DEVICE bool testTriangle(
+	HIPRT_DEVICE bool intersectTriangle(
 		const hiprtRay& ray, const float3& invD, TrianglePairNode* nodes, uint32_t leafAddr, uint32_t leafType, hiprtHit& hit );
+
+	HIPRT_DEVICE bool completeTriangleHit( TrianglePairNode* nodes, uint32_t leafAddr, uint32_t leafType, hiprtHit& hit );
 
 	HIPRT_DEVICE uint32_t testTrianglePair(
 		const hiprtRay&		ray,
@@ -574,11 +576,19 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangleNode(
 	{
 		TrianglePairNode* pairNodes = reinterpret_cast<TrianglePairNode*>( nodes );
 
+		// Both triangles of the pair are intersected before either result is read, so that the two intersection requests are in
+		// flight together. The primitive indices of the leaf are loaded only for a hit, by completeTriangleHit(): read before
+		// the second intersection, they would put one more dependent load between the two requests
+		hiprtHit secondHit	  = hit;
+		bool	 firstHasHit  = this->intersectTriangle( ray, invD, pairNodes, leafAddr, TriangleType, hit );
+		bool	 secondHasHit = this->intersectTriangle( ray, invD, pairNodes, leafAddr, TriangleType + 1, secondHit );
+
 		if constexpr ( TraversalType == hiprtTraversalTerminateAtAnyHit )
 		{
+			// On a leaf resumed after a hit of its first triangle (Triangle0Processed), the first intersection is discarded
 			if ( ( triangleMask & Triangle0Processed ) == 0 )
 			{
-				hasHit = this->testTriangle( ray, invD, pairNodes, leafAddr, TriangleType, hit );
+				hasHit = firstHasHit && this->completeTriangleHit( pairNodes, leafAddr, TriangleType, hit );
 				if ( useFilter && hasHit && filterFunc( geomType >> 1, m_rayType, m_tableHeader, ray, m_payload, hit ) )
 					hasHit = false;
 				triangleMask |= Triangle0Processed;
@@ -586,9 +596,17 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangleNode(
 
 			if ( !hasHit )
 			{
-				hasHit = this->testTriangle( ray, invD, pairNodes, leafAddr, TriangleType + 1, hit );
-				if ( useFilter && hasHit && filterFunc( geomType >> 1, m_rayType, m_tableHeader, ray, m_payload, hit ) )
+				hasHit = secondHasHit && this->completeTriangleHit( pairNodes, leafAddr, TriangleType + 1, secondHit );
+				if ( useFilter && hasHit && filterFunc( geomType >> 1, m_rayType, m_tableHeader, ray, m_payload, secondHit ) )
 					hasHit = false;
+
+				if ( hasHit )
+				{
+					hit.t	   = secondHit.t;
+					hit.normal = secondHit.normal;
+					hit.primID = secondHit.primID;
+					hit.uv	   = secondHit.uv;
+				}
 				triangleMask |= Triangle1Processed;
 			}
 
@@ -596,12 +614,11 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangleNode(
 		}
 		else
 		{
-			hasHit = this->testTriangle( ray, invD, pairNodes, leafAddr, TriangleType, hit );
+			hasHit = firstHasHit && this->completeTriangleHit( pairNodes, leafAddr, TriangleType, hit );
 			if ( useFilter && hasHit && filterFunc( geomType >> 1, m_rayType, m_tableHeader, ray, m_payload, hit ) )
 				hasHit = false;
 
-			hiprtHit secondHit	  = hit;
-			bool	 secondHasHit = this->testTriangle( ray, invD, pairNodes, leafAddr, TriangleType + 1, secondHit );
+			secondHasHit = secondHasHit && this->completeTriangleHit( pairNodes, leafAddr, TriangleType + 1, secondHit );
 			if ( useFilter && secondHasHit && filterFunc( geomType >> 1, m_rayType, m_tableHeader, ray, m_payload, secondHit ) )
 				secondHasHit = false;
 
@@ -618,8 +635,9 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangleNode(
 	return hasHit;
 }
 
+// Intersection of one triangle of a pair leaf: t and uv of the hit. completeTriangleHit() gives its primitive index and normal
 template <typename Stack, hiprtTraversalType TraversalType>
-HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangle(
+HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::intersectTriangle(
 	const hiprtRay&				   ray,
 	[[maybe_unused]] const float3& invD,
 	TrianglePairNode*			   nodes,
@@ -627,18 +645,15 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangle(
 	uint32_t					   leafType,
 	hiprtHit&					   hit )
 {
-	const TrianglePairNode& node = nodes[leafAddr];
-	if ( node.getPrimIndex( 0 ) == node.getPrimIndex( 1 ) && leafType == TriangleType + 1 ) return false;
 	bool hasHit = false;
 #if HIPRT_RTIP < 11
+	const TrianglePairNode& node = nodes[leafAddr];
+	if ( node.getPrimIndex( 0 ) == node.getPrimIndex( 1 ) && leafType == TriangleType + 1 ) return false;
 	hasHit =
 		node.m_triPair.fetchTriangle( leafType & 1 ).intersect( ray, hit.uv, hit.t, node.m_flags >> ( ( leafType & 1 ) * 8 ) );
-	if ( hasHit )
-	{
-		hit.primID = leafType & 1 ? node.getPrimIndex( 1 ) : node.getPrimIndex( 0 );
-		hit.normal = node.getNormal( leafType & 1 );
-	}
 #else
+	// The hardware intersection reads only the vertices of the leaf. The second triangle of a leaf holding a single triangle
+	// repeats its third vertex (zero area): completeTriangleHit() rejects any hit reported on it
 	auto result = __builtin_amdgcn_image_bvh_intersect_ray_l(
 		encodeBaseAddr( nodes, encodeNodeIndex( leafAddr, leafType ) ),
 		ray.maxT,
@@ -651,14 +666,25 @@ HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::testTriangle(
 	hasHit		   = ray.minT <= t && t <= ray.maxT;
 	if ( hasHit )
 	{
-		hit.t	   = t;
-		hit.uv.x   = __int_as_float( result[2] ) * invDenom;
-		hit.uv.y   = __int_as_float( result[3] ) * invDenom;
-		hit.primID = leafType & 1 ? node.getPrimIndex( 1 ) : node.getPrimIndex( 0 );
-		hit.normal = node.getNormal( leafType & 1 );
+		hit.t	 = t;
+		hit.uv.x = __int_as_float( result[2] ) * invDenom;
+		hit.uv.y = __int_as_float( result[3] ) * invDenom;
 	}
 #endif
 	return hasHit;
+}
+
+// Primitive index and normal of a hit found by intersectTriangle(). False for the second triangle of a leaf holding a single
+// triangle: both primitive indices of such a leaf are the index of its triangle
+template <typename Stack, hiprtTraversalType TraversalType>
+HIPRT_DEVICE bool TraversalBase<Stack, TraversalType>::completeTriangleHit(
+	TrianglePairNode* nodes, uint32_t leafAddr, uint32_t leafType, hiprtHit& hit )
+{
+	const TrianglePairNode& node = nodes[leafAddr];
+	if ( leafType == TriangleType + 1 && node.getPrimIndex( 0 ) == node.getPrimIndex( 1 ) ) return false;
+	hit.primID = leafType & 1 ? node.getPrimIndex( 1 ) : node.getPrimIndex( 0 );
+	hit.normal = node.getNormal( leafType & 1 );
+	return true;
 }
 
 template <typename Stack, hiprtTraversalType TraversalType>
@@ -860,7 +886,7 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 				}
 				else if constexpr ( is_same<PrimitiveNode, TrianglePairNode>::value )
 				{
-					// Every field of the hit but its normal. testTriangle() computes the normal of every closer hit found along
+					// Every field of the hit but its normal. completeTriangleHit() computes the normal of every closer hit found along
 					// the ray from the vertices of its triangle: copied into the result, each of these normals would be kept
 					// and its vertices loaded, although only the normal of the closest hit is returned
 					result.primID  = hit.primID;
@@ -890,7 +916,7 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 	{
 		if ( resultLeafAddr != InvalidValue )
 		{
-			// Same normal as testTriangle(): the first triangle of the pair is index 0 (TriangleType), the second index 1
+			// Same normal as completeTriangleHit(): the first triangle of the pair is index 0 (TriangleType), the second index 1
 			const TrianglePairNode& node = m_primNodes[resultLeafAddr];
 			result.normal				 = node.getNormal( result.primID == node.getPrimIndex( 0 ) ? 0u : 1u );
 		}
