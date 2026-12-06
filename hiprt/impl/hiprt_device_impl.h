@@ -821,6 +821,9 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 	}
 	hiprtHit result;
 
+	// Address of the triangle pair leaf of the closest hit, whose normal is computed once at the end of the traversal
+	[[maybe_unused]] uint32_t resultLeafAddr = InvalidValue;
+
 	if ( m_stack.empty() ) m_stack.push( InvalidValue );
 
 	while ( m_nodeIndex != InvalidValue || m_leafIndex != InvalidValue )
@@ -855,6 +858,17 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 					m_state = hiprtTraversalStateHit;
 					return hit;
 				}
+				else if constexpr ( is_same<PrimitiveNode, TrianglePairNode>::value )
+				{
+					// Every field of the hit but its normal. testTriangle() computes the normal of every closer hit found along
+					// the ray from the vertices of its triangle: copied into the result, each of these normals would be kept
+					// and its vertices loaded, although only the normal of the closest hit is returned
+					result.primID  = hit.primID;
+					result.uv	   = hit.uv;
+					result.t	   = hit.t;
+					resultLeafAddr = getNodeAddr( m_leafIndex );
+					ray.maxT	   = hit.t;
+				}
 				else
 				{
 					result	 = hit;
@@ -869,6 +883,16 @@ HIPRT_DEVICE hiprtHit GeomTraversal<Stack, PrimitiveNode, TraversalType>::getNex
 				m_leafIndex = m_nodeIndex;
 				m_nodeIndex = m_stack.pop();
 			}
+		}
+	}
+
+	if constexpr ( TraversalType != hiprtTraversalTerminateAtAnyHit && is_same<PrimitiveNode, TrianglePairNode>::value )
+	{
+		if ( resultLeafAddr != InvalidValue )
+		{
+			// Same normal as testTriangle(): the first triangle of the pair is index 0 (TriangleType), the second index 1
+			const TrianglePairNode& node = m_primNodes[resultLeafAddr];
+			result.normal				 = node.getNormal( result.primID == node.getPrimIndex( 0 ) ? 0u : 1u );
 		}
 	}
 
